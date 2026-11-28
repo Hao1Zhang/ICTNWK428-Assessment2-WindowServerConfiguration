@@ -1,36 +1,27 @@
 # Windows Server Administration Module.
 # Provides functions to configure and manage Windows Server 2022 for Mick and Macks Pies.
 
-# Records script activities in a log file on the server.
+# Records script activities in a log file on the remote server.
 function Write-ActivityLog {
     param(
         $Session, # The remote PowerShell session.
-        [string]$Task #The description of the task being performed.
+        [string]$Task # The task description.
     )
-
-    try {
-        Invoke-Command -Session $Session -ScriptBlock {
-            param(
-                [string]$taskDescription
-            )
-
-            $logDirectory = "C:\myLogs"
-            $logFile = "$logDirectory\activity.log"
-
-            if (-not (Test-Path $logDirectory)) {
-                New-Item -Path $logDirectory -ItemType Directory | Out-Null
-            }
-
-            $dateTime = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-            $logMessage = "$dateTime - $taskDescription"
-
-            Add-Content -Path $logFile -Value $logMessage -ErrorAction Stop
-
-            Write-Host "Activity logged successfully."
-        } -ArgumentList $Task -ErrorAction Stop
+    $logScript = {
+        param([string]$taskDescription)
+        $logDirectory = 'C:\myLogs'
+        if (-not (Test-Path $logDirectory)) {
+            New-Item -Path $logDirectory -ItemType Directory -ErrorAction Stop | Out-Null
+        }
+        $dateTime = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Add-Content -Path "$logDirectory\activity.log" -Value "$dateTime - $taskDescription" -ErrorAction Stop
     }
-    catch {
-        Write-Host "Error writing activity log: $_"
+    # Allow local logging for the localhost disk cleanup task.
+    if ($null -eq $Session) {
+        & $logScript $Task
+    }
+    else {
+        Invoke-Command -Session $Session -ScriptBlock $logScript -ArgumentList $Task -ErrorAction Stop
     }
 }
 
@@ -39,180 +30,92 @@ function Test-ServerConnection {
     param(
         [string]$ServerIP # The IP address of the target server.
     )
-
     $session = $null
-
     try {
-        # Prompt for server administrator credentials.
-        $cred = Get-Credential -Message "Enter the Server Administrator credentials"
-
-        # Establish a remote PowerShell session.
+        $cred = Get-Credential -Message 'Enter the Server Administrator credentials'
         $session = New-PSSession -ComputerName $ServerIP -Credential $cred -ErrorAction Stop
-
-        # Execute a test command on the remote server.
         Invoke-Command -Session $session -ScriptBlock {
-            Get-ComputerInfo -Property "CsDNSHostname"
+            Get-ComputerInfo -Property CsDNSHostname
             Get-Date
         } -ErrorAction Stop
-
-        # Record the test activity on the server.
-        Write-ActivityLog -Session $session -Task "Testing remote server connection"
-
-        Write-Host "Remote server connection test completed." -ForegroundColor Green
+        Write-ActivityLog -Session $session -Task 'Testing remote server connection'
+        Write-Host 'Remote server connection test completed.' -ForegroundColor Green
     }
-    catch {
-        Write-Host "Server connection test failed: $_" -ForegroundColor Red
-    }
+    catch { Write-Error "Server connection test failed: $_" }
     finally {
-        # Close the remote PowerShell session.
-        if ($null -ne $session) {
-            Remove-PSSession -Session $session
-        }
+        if ($null -ne $session) { Remove-PSSession -Session $session }
     }
 }
 
-# Installs Active Directory Domain Services and creates the Mick and Macks Pies domain on the remote server.
+# Promotes Windows Server 2022 to a Domain Controller.
 function Install-DomainController {
     param(
         [Parameter(Mandatory = $true)]
         [string]$ServerIP # The IP address of the target server.
     )
-
     $session = $null
-    $domainName = "HZmicksandmacks.local"
-
+    $domainName = 'HZmicksandmacks.local'
     try {
-        # Request administrator credentials.
-        $cred = Get-Credential -Message "Enter the Server Administrator credentials"
-
-        # Establish a remote PowerShell session.
+        $cred = Get-Credential -Message 'Enter the Server Administrator credentials'
         $session = New-PSSession -ComputerName $ServerIP -Credential $cred -ErrorAction Stop
-
         # Validate the target operating system and domain membership.
         Invoke-Command -Session $session -ScriptBlock {
             $os = Get-CimInstance Win32_OperatingSystem
             $computer = Get-CimInstance Win32_ComputerSystem
-
-            if ($os.Caption -notlike "*Windows Server 2022*") {
-                throw "The target must be Windows Server 2022."
-            }
-
-            if ($computer.PartOfDomain) {
-                throw "The target already belongs to a domain."
+            if ($os.Caption -notlike '*Windows Server 2022*' -or $computer.PartOfDomain) {
+                throw 'Target must be a standalone Windows Server 2022 assessment VM.'
             }
         } -ErrorAction Stop
-
-        # Request the Directory Services Restore Mode password.
-        $safeModePassword = Read-Host -Prompt "Enter the DSRM password" -AsSecureString
-
-        # Record the activity on the server.
-        Write-ActivityLog -Session $session -Task "Starting Domain Controller configuration"
-
-        # Install Active Directory Domain Services.
+        $safeModePassword = Read-Host -Prompt 'Enter the DSRM password' -AsSecureString
+        Write-ActivityLog -Session $session -Task 'Starting Domain Controller configuration'
         Invoke-Command -Session $session -ScriptBlock {
-            $adFeature = Get-WindowsFeature -Name AD-Domain-Services
-
-            if (-not $adFeature.Installed) {
-                Install-WindowsFeature -Name AD-Domain-Services `
-                    -IncludeManagementTools -ErrorAction Stop
-            }
-            else {
-                Write-Host "Active Directory Domain Services is already installed."
+            if (-not (Get-WindowsFeature -Name AD-Domain-Services).Installed) {
+                $result = Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools -ErrorAction Stop
+                if (-not $result.Success) { throw 'AD DS installation failed.' }
             }
         } -ErrorAction Stop
-
-        Write-ActivityLog -Session $session -Task "Active Directory Domain Services installed"
-
-        # Promote the server to a Domain Controller.
+        Write-ActivityLog -Session $session -Task 'Active Directory Domain Services installed'
         Invoke-Command -Session $session -ScriptBlock {
-            param(
-                [string]$domain,
-                [SecureString]$password
-            )
-
-            Import-Module ADDSDeployment
-
-            Install-ADDSForest `
-                -DomainName $domain `
-                -InstallDNS `
-                -SafeModeAdministratorPassword $password `
-                -NoRebootOnCompletion:$true `
-                -Force `
-                -ErrorAction Stop
-
+            param([string]$domain, [SecureString]$password)
+            Import-Module ADDSDeployment -ErrorAction Stop
+            Install-ADDSForest -DomainName $domain -InstallDNS `
+                -SafeModeAdministratorPassword $password -NoRebootOnCompletion:$true -Force -ErrorAction Stop
         } -ArgumentList $domainName, $safeModePassword -ErrorAction Stop
-
-        # Record the promotion activity before restarting.
         Write-ActivityLog -Session $session -Task "Domain Controller promotion configured for $domainName"
-
-        Write-Host "Domain Controller configuration completed." -ForegroundColor Green
-        Write-Host "Restart the server to complete the promotion."
+        Write-Host 'Restart the server to complete the promotion.'
     }
-    catch {
-        Write-Host "Domain Controller configuration failed: $_" -ForegroundColor Red
-    }
+    catch { Write-Error "Domain Controller configuration failed: $_" }
     finally {
-        if ($null -ne $session) {
-            Remove-PSSession -Session $session
-        }
+        if ($null -ne $session) { Remove-PSSession -Session $session }
     }
 }
 
-# Connects to a remote computer within the domain.
+# Connects to a remote computer within the assessment domain.
 function Connect-DomainComputer {
     param(
         [Parameter(Mandatory = $true)]
         [string]$ComputerName # The name of the target domain computer.
     )
-
     $session = $null
-    $domainName = "HZmicksandmacks.local"
-
+    $domainName = 'HZmicksandmacks.local'
     try {
-        # Check the domain membership of the client computer.
         $computer = Get-CimInstance Win32_ComputerSystem
-
-        if (-not $computer.PartOfDomain) {
-            throw "The client computer is not joined to a domain."
+        if (-not $computer.PartOfDomain -or $computer.Domain -ne $domainName) {
+            throw "The client is not joined to $domainName."
         }
-
-        if ($computer.Domain -ne $domainName) {
-            throw "The client computer is not joined to $domainName."
-        }
-
-        # Request administrator credentials.
-        $cred = Get-Credential -Message "Enter the Domain Administrator credentials"
-
-        # Establish a remote PowerShell session.
-        $session = New-PSSession -ComputerName $ComputerName `
-            -Credential $cred -ErrorAction Stop
-
-        # Check the domain membership of the remote computer.
+        $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+        $session = New-PSSession -ComputerName $ComputerName -Credential $cred -ErrorAction Stop
         $remoteDomain = Invoke-Command -Session $session -ScriptBlock {
             (Get-CimInstance Win32_ComputerSystem).Domain
         } -ErrorAction Stop
-
-        if ($remoteDomain -ne $domainName) {
-            throw "The remote computer is not joined to $domainName."
-        }
-
-        # Record the connection activity.
+        if ($remoteDomain -ne $domainName) { throw 'Target is outside the assessment domain.' }
         Write-ActivityLog -Session $session -Task "Remote connection established to $ComputerName"
-
-        Write-Host "Connected to $ComputerName." -ForegroundColor Green
-        Write-Host "Type Exit-PSSession to disconnect."
-
-        # Enter the interactive remote session.
-        Enter-PSSession -Session $session
+        # Return the session so the caller can enter it interactively.
+        $session
     }
     catch {
-        Write-Host "Remote connection failed: $_" -ForegroundColor Red
-    }
-    finally {
-        # Remove the remote session.
-        if ($null -ne $session) {
-            Remove-PSSession -Session $session
-        }
+        if ($null -ne $session) { Remove-PSSession -Session $session }
+        Write-Error "Remote connection failed: $_"
     }
 }
 
@@ -220,73 +123,89 @@ function Connect-DomainComputer {
 function New-DomainOU {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$ServerIP, # The IP address of the Domain
+        [string]$ServerIP, # The address or hostname of the Domain Controller.
         [Parameter(Mandatory = $true)]
         [string]$CsvPath # The path to the CSV file.
     )
-
     $session = $null
-
     try {
-        # Check whether the CSV file exists.
-        if (-not (Test-Path $CsvPath)) {
-            throw "CSV file does not exist."
-        }
-
-        # Import CSV data and retrieve unique OU names.
-        $users = Import-Csv -Path $CsvPath
+        if (-not (Test-Path $CsvPath)) { throw 'CSV file does not exist.' }
+        $users = Import-Csv -Path $CsvPath -ErrorAction Stop
         $ouNames = $users | Select-Object -ExpandProperty OU -Unique
-
-        # Request administrator credentials.
-        $cred = Get-Credential -Message "Enter the Domain Administrator credentials"
-
-        # Establish a remote PowerShell session.
+        $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
         $session = New-PSSession -ComputerName $ServerIP -Credential $cred -ErrorAction Stop
-
         foreach ($ouName in $ouNames) {
+            if ([string]::IsNullOrWhiteSpace($ouName)) { throw 'OU name is missing.' }
             Write-ActivityLog -Session $session -Task "Checking Organizational Unit: $ouName"
-
             Invoke-Command -Session $session -ScriptBlock {
-                param(
-                    [string]$name
-                )
-
-                Import-Module ActiveDirectory
-
-                $domainPath = "DC=HZmicksandmacks,DC=local"
+                param([string]$name)
+                Import-Module ActiveDirectory -ErrorAction Stop
+                $domainPath = 'DC=HZmicksandmacks,DC=local'
+                if ((Get-ADDomain).DistinguishedName -ne $domainPath) { throw 'Wrong domain.' }
                 $ouPath = "OU=$name,$domainPath"
-
-                # Check whether the OU already exists.
-                $existingOU = Get-ADOrganizationalUnit -Filter {
-                    DistinguishedName -eq $ouPath
-                } -ErrorAction Stop
-
-                if ($existingOU) {
-                    Write-Host "OU $name already exists."
+                $existingOU = Get-ADOrganizationalUnit -Filter { DistinguishedName -eq $ouPath } -ErrorAction Stop
+                if (-not $existingOU) {
+                    New-ADOrganizationalUnit -Name $name -Path $domainPath -Description "$name Department" `
+                        -ProtectedFromAccidentalDeletion $true -ErrorAction Stop
+                    Write-Host "OU $name created successfully."
                 }
-                else {
-                    # Create the new Organizational Unit.
-                    New-ADOrganizationalUnit `
-                        -Name $name `
-                        -Path $domainPath `
-                        -Description "$name Department" `
-                        -ProtectedFromAccidentalDeletion $true `
-                        -ErrorAction Stop
-
-                    Write-Host "OU $name created successfully." -ForegroundColor Green
-                }
+                else { Write-Host "OU $name already exists." }
             } -ArgumentList $ouName -ErrorAction Stop
         }
-
-        Write-ActivityLog -Session $session -Task "Organizational Unit processing completed"
+        Write-ActivityLog -Session $session -Task 'Organizational Unit processing completed'
     }
-    catch {
-        Write-Host "OU creation failed: $_" -ForegroundColor Red
-    }
+    catch { Write-Error "OU creation failed: $_" }
     finally {
-        if ($null -ne $session) {
-            Remove-PSSession -Session $session
+        if ($null -ne $session) { Remove-PSSession -Session $session }
+    }
+}
+
+# Creates Active Directory users from a CSV file.
+function Import-DomainUsers {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServerIP, # The address or hostname of the Domain Controller.
+        [Parameter(Mandatory = $true)]
+        [string]$CsvPath # The path to the CSV file.
+    )
+    $session = $null
+    try {
+        if (-not (Test-Path $CsvPath)) { throw 'CSV file does not exist.' }
+        $users = Import-Csv -Path $CsvPath -ErrorAction Stop
+        $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+        $password = Read-Host -Prompt 'Enter the initial user password' -AsSecureString
+        $session = New-PSSession -ComputerName $ServerIP -Credential $cred -ErrorAction Stop
+        foreach ($user in $users) {
+            $firstName = $user.FirstName
+            $lastName = $user.LastName
+            $ouName = $user.OU
+            $username = "$firstName$lastName".ToLower()
+            Write-ActivityLog -Session $session -Task "Processing AD user: $username"
+            Invoke-Command -Session $session -ScriptBlock {
+                param([string]$firstName, [string]$lastName, [string]$username,
+                    [string]$ouName, [SecureString]$password)
+                Import-Module ActiveDirectory -ErrorAction Stop
+                $domainName = 'HZmicksandmacks.local'
+                $domainPath = 'DC=HZmicksandmacks,DC=local'
+                if ((Get-ADDomain).DistinguishedName -ne $domainPath) { throw 'Wrong domain.' }
+                $ouPath = "OU=$ouName,$domainPath"
+                $existingUser = Get-ADUser -Filter { SamAccountName -eq $username } -ErrorAction Stop
+                if ($existingUser) { Write-Host "User $username already exists." }
+                else {
+                    $existingOU = Get-ADOrganizationalUnit -Filter { DistinguishedName -eq $ouPath } -ErrorAction Stop
+                    if (-not $existingOU) { throw "Organizational Unit $ouName does not exist." }
+                    New-ADUser -Name "$firstName $lastName" -GivenName $firstName -Surname $lastName `
+                        -SamAccountName $username -UserPrincipalName "$username@$domainName" -Path $ouPath `
+                        -AccountPassword $password -Enabled $true -ChangePasswordAtLogon $true -ErrorAction Stop
+                    Write-Host "User $username created successfully."
+                }
+            } -ArgumentList $firstName, $lastName, $username, $ouName, $password -ErrorAction Stop
         }
+        Write-ActivityLog -Session $session -Task 'Active Directory user processing completed'
+    }
+    catch { Write-Error "User creation failed: $_" }
+    finally {
+        if ($null -ne $session) { Remove-PSSession -Session $session }
     }
 }
 
@@ -298,80 +217,188 @@ function Join-DomainComputer {
         [Parameter(Mandatory = $true)]
         [string]$ComputerIP # The IP address of the target computer.
     )
-
     $session = $null
-    $domainName = "HZmicksandmacks.local"
-
+    $domainName = 'HZmicksandmacks.local'
     try {
-        # Request domain administrator credentials.
-        $domainCred = Get-Credential -Message "Enter the Domain Administrator credentials"
-
-        # Request target computer administrator credentials.
-        $localCred = Get-Credential -Message "Enter the target computer Local Administrator credentials"
-
-        # Establish a connection to the Domain Controller.
-        $session = New-PSSession -ComputerName $ServerIP `
-            -Credential $domainCred -ErrorAction Stop
-
-        # Check that the server belongs to the assessment domain.
+        $domainCred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+        $localCred = Get-Credential -Message 'Enter the target computer Local Administrator credentials'
+        $session = New-PSSession -ComputerName $ServerIP -Credential $domainCred -ErrorAction Stop
         $serverDomain = Invoke-Command -Session $session -ScriptBlock {
             (Get-CimInstance Win32_ComputerSystem).Domain
         } -ErrorAction Stop
-
-        if ($serverDomain -ne $domainName) {
-            throw "The server does not belong to $domainName."
-        }
-
+        if ($serverDomain -ne $domainName) { throw 'Wrong domain.' }
         Write-ActivityLog -Session $session -Task "Checking connectivity to $ComputerIP"
-
-        # Check connectivity from the Domain Controller.
         $isConnected = Invoke-Command -Session $session -ScriptBlock {
-            param(
-                [string]$targetIP
-            )
-
+            param([string]$targetIP)
             Test-Connection -ComputerName $targetIP -Count 2 -Quiet
         } -ArgumentList $ComputerIP -ErrorAction Stop
-
-        if (-not $isConnected) {
-            throw "The target computer $ComputerIP is not contactable."
-        }
-
-        Write-Host "Target computer is contactable." -ForegroundColor Green
-
+        if (-not $isConnected) { throw "Target $ComputerIP is not contactable." }
         Write-ActivityLog -Session $session -Task "Joining $ComputerIP to $domainName"
-
-        # Join the target computer to the domain from the server.
         Invoke-Command -Session $session -ScriptBlock {
-            param(
-                [string]$targetIP,
-                [string]$domain,
-                $domainCredential,
-                $localCredential
-            )
-
-            Add-Computer `
-                -ComputerName $targetIP `
-                -DomainName $domain `
-                -Credential $domainCredential `
-                -LocalCredential $localCredential `
-                -PassThru `
-                -Verbose `
-                -ErrorAction Stop
-
+            param([string]$targetIP, [string]$domain, $domainCredential, $localCredential)
+            $result = Add-Computer -ComputerName $targetIP -DomainName $domain -Credential $domainCredential `
+                -LocalCredential $localCredential -PassThru -Verbose -ErrorAction Stop
+            if (-not $result.HasSucceeded) { throw 'Domain join failed.' }
+            $result
         } -ArgumentList $ComputerIP, $domainName, $domainCred, $localCred -ErrorAction Stop
-
         Write-ActivityLog -Session $session -Task "Domain join command completed for $ComputerIP"
-
-        Write-Host "Domain join command completed." -ForegroundColor Green
-        Write-Host "Restart the target computer to complete the domain join."
+        Write-Host 'Restart the target computer to complete the domain join.'
     }
-    catch {
-        Write-Host "Domain join failed: $_" -ForegroundColor Red
-    }
+    catch { Write-Error "Domain join failed: $_" }
     finally {
-        if ($null -ne $session) {
-            Remove-PSSession -Session $session
-        }
+        if ($null -ne $session) { Remove-PSSession -Session $session }
     }
 }
+
+# Configures the DHCP service on Windows Server 2022.
+function Set-DHCPConfiguration {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServerIP # The IP address or hostname of the Domain Controller.
+    )
+    $session = $null
+    $domainName = 'HZmicksandmacks.local'
+    try {
+        $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+        $session = New-PSSession -ComputerName $ServerIP -Credential $cred -ErrorAction Stop
+        $serverDomain = Invoke-Command -Session $session -ScriptBlock {
+            (Get-CimInstance Win32_ComputerSystem).Domain
+        } -ErrorAction Stop
+        if ($serverDomain -ne $domainName) { throw 'Wrong domain.' }
+        Write-ActivityLog -Session $session -Task 'Starting DHCP server configuration'
+        Invoke-Command -Session $session -ScriptBlock {
+            param([string]$domainName)
+            $serverIP = '10.1.1.10'
+            $scopeID = '10.1.1.0'
+            $subnetMask = '255.255.255.0'
+            $startRange = '10.1.1.100'
+            $endRange = '10.1.1.200'
+            # Confirm the planned static server address is present.
+            Get-NetIPAddress -IPAddress $serverIP -ErrorAction Stop | Out-Null
+            if (-not (Get-WindowsFeature -Name DHCP).Installed) {
+                $result = Install-WindowsFeature -Name DHCP -IncludeManagementTools -ErrorAction Stop
+                if (-not $result.Success) { throw 'DHCP installation failed.' }
+            }
+            Import-Module DhcpServer -ErrorAction Stop
+            $serverName = "$env:COMPUTERNAME.$domainName"
+            $authorizedServer = Get-DhcpServerInDC -ErrorAction Stop | Where-Object {
+                $_.IPAddress -eq $serverIP -and $_.DnsName -eq $serverName
+            }
+            if (-not $authorizedServer) {
+                Add-DhcpServerInDC -DnsName $serverName -IPAddress $serverIP -ErrorAction Stop
+            }
+            # Check existing DHCP address pools.
+            $existingScopes = Get-DhcpServerv4Scope -ErrorAction Stop
+            $existingScopes | Format-Table ScopeId, Name, StartRange, EndRange, State
+            $existingScope = $existingScopes | Where-Object { $_.ScopeId -eq $scopeID }
+            if (-not $existingScope) {
+                Add-DhcpServerv4Scope -Name 'Mick and Macks DHCP Scope' -StartRange $startRange `
+                    -EndRange $endRange -SubnetMask $subnetMask -State Active -ErrorAction Stop
+            }
+            else {
+                if ($existingScope.StartRange -ne $startRange -or $existingScope.EndRange -ne $endRange -or
+                    $existingScope.SubnetMask -ne $subnetMask) {
+                    throw 'Existing DHCP scope has different network settings.'
+                }
+                Set-DhcpServerv4Scope -ScopeId $scopeID -State Active -ErrorAction Stop
+            }
+            Set-DhcpServerv4OptionValue -ScopeId $scopeID -DnsServer $serverIP `
+                -DnsDomain $domainName -ErrorAction Stop
+            Restart-Service -Name DHCPServer -ErrorAction Stop
+            Get-DhcpServerv4Scope -ScopeId $scopeID
+            Get-DhcpServerv4OptionValue -ScopeId $scopeID
+            Get-DhcpServerv4ScopeStatistics -ScopeId $scopeID
+        } -ArgumentList $domainName -ErrorAction Stop
+        Write-ActivityLog -Session $session -Task 'DHCP server configuration completed'
+    }
+    catch { Write-Error "DHCP configuration failed: $_" }
+    finally {
+        if ($null -ne $session) { Remove-PSSession -Session $session }
+    }
+}
+
+# Retrieves the ten most recent System errors and saves them to a text file.
+function Get-TopSystemErrors {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ComputerIP # The IP address or hostname of the target domain computer.
+    )
+    $session = $null
+    try {
+        $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+        $session = New-PSSession -ComputerName $ComputerIP -Credential $cred -ErrorAction Stop
+        Write-ActivityLog -Session $session -Task 'Retrieving top ten System errors'
+        Invoke-Command -Session $session -ScriptBlock {
+            $logDirectory = 'C:\myLogs'
+            if (-not (Test-Path $logDirectory)) {
+                New-Item -Path $logDirectory -ItemType Directory -ErrorAction Stop | Out-Null
+            }
+            # Level 2 represents Error events in the Windows event log.
+            $events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 2 } -MaxEvents 10 -ErrorAction Stop
+            $events | Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message |
+                Format-List | Out-File -FilePath "$logDirectory\toptenerrors.txt" -Width 200 -ErrorAction Stop
+            Get-Content "$logDirectory\toptenerrors.txt"
+        } -ErrorAction Stop
+        Write-ActivityLog -Session $session -Task 'System error report completed'
+    }
+    catch { Write-Error "System error report failed: $_" }
+    finally {
+        if ($null -ne $session) { Remove-PSSession -Session $session }
+    }
+}
+
+# Registers a daily disk cleanup task at 6 AM on a local or remote computer.
+function Register-DiskCleanupTask {
+    param(
+        [string]$ComputerIP = 'localhost' # The target computer; defaults to localhost.
+    )
+    $session = $null
+    try {
+        $taskScript = {
+            # Only configure computers in the assessment domain.
+            if ((Get-CimInstance Win32_ComputerSystem).Domain -ne 'HZmicksandmacks.local') {
+                throw 'Target is outside the assessment domain.'
+            }
+            $cleanupPath = "$env:SystemRoot\System32\cleanmgr.exe"
+            if (-not (Test-Path $cleanupPath)) { throw 'Disk Cleanup is not installed on the target.' }
+            # Create the action and daily trigger.
+            $action = New-ScheduledTaskAction -Execute $cleanupPath -Argument '/verylowdisk'
+            $trigger = New-ScheduledTaskTrigger -Daily -At '6:00 AM'
+            Register-ScheduledTask -TaskName 'MickAndMacksDiskCleanup' -Action $action -Trigger $trigger `
+                -User 'SYSTEM' -RunLevel Highest -Force -ErrorAction Stop
+            Get-ScheduledTask -TaskName 'MickAndMacksDiskCleanup'
+        }
+        if ($ComputerIP -eq 'localhost') {
+            if ((Get-CimInstance Win32_ComputerSystem).Domain -ne 'HZmicksandmacks.local') {
+                throw 'Local computer is outside the assessment domain.'
+            }
+            Write-ActivityLog -Task 'Registering daily disk cleanup task'
+            & $taskScript
+            Write-ActivityLog -Task 'Daily disk cleanup task registered'
+        }
+        else {
+            $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+            $session = New-PSSession -ComputerName $ComputerIP -Credential $cred -ErrorAction Stop
+            Write-ActivityLog -Session $session -Task 'Registering daily disk cleanup task'
+            Invoke-Command -Session $session -ScriptBlock $taskScript -ErrorAction Stop
+            Write-ActivityLog -Session $session -Task 'Daily disk cleanup task registered'
+        }
+    }
+    catch { Write-Error "Disk cleanup task registration failed: $_" }
+    finally {
+        if ($null -ne $session) { Remove-PSSession -Session $session }
+    }
+}
+
+Export-ModuleMember -Function @(
+    'Write-ActivityLog',
+    'Test-ServerConnection',
+    'Install-DomainController',
+    'Connect-DomainComputer',
+    'New-DomainOU',
+    'Import-DomainUsers',
+    'Join-DomainComputer',
+    'Set-DHCPConfiguration',
+    'Get-TopSystemErrors',
+    'Register-DiskCleanupTask'
+)
