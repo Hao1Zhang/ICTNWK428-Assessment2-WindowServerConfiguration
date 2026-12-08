@@ -1,4 +1,4 @@
-# Windows Server Administration Module.
+﻿# Windows Server Administration Module.
 # Provides functions to configure and manage Windows Server 2022 for Mick and Macks Pies.
 
 # Records script activities in a log file on the remote server.
@@ -390,6 +390,104 @@ function Register-DiskCleanupTask {
     }
 }
 
+# Deploys the network drive mapping script using Group Policy.
+function Set-NetworkDriveGPO {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServerIP, # The target Domain Controller.
+        [string]$ScriptPath = '.\Map-NetworkDrive.ps1' # The local mapping script.
+    )
+    $session = $null
+    try {
+        $scriptContent = Get-Content -LiteralPath $ScriptPath -Raw -ErrorAction Stop
+        $cred = Get-Credential -Message 'Enter the Domain Administrator credentials'
+        $session = New-PSSession -ComputerName $ServerIP -Credential $cred -ErrorAction Stop
+        Write-ActivityLog -Session $session -Task 'Starting network drive GPO deployment'
+        Invoke-Command -Session $session -ScriptBlock {
+            param([string]$scriptContent)
+            $ErrorActionPreference = 'Stop'
+            Import-Module ActiveDirectory
+            Import-Module GroupPolicy
+            $domain = Get-ADDomain
+            if ($domain.DNSRoot -ne 'HZmicksandmacks.local' -or $env:COMPUTERNAME -ne 'SERVER1') {
+                throw 'Target must be Server1 in the assessment domain.'
+            }
+            $gpoName = 'Map Network Drive'
+            $server = $domain.PDCEmulator
+            $gpo = Get-GPO -Name $gpoName -Domain $domain.DNSRoot -Server $server -ErrorAction SilentlyContinue
+            if ($null -eq $gpo) {
+                $gpo = New-GPO -Name $gpoName -Domain $domain.DNSRoot -Server $server
+            }
+            # Locate the local SYSVOL directory to avoid a remote authentication double hop.
+            $sysvol = (Get-SmbShare -Name SYSVOL).Path
+            $gpoId = '{' + $gpo.Id.ToString().ToUpper() + '}'
+            $gpoPath = Join-Path $sysvol "$($domain.DNSRoot)\Policies\$gpoId"
+            $scriptsPath = Join-Path $gpoPath 'User\Scripts'
+            $logonPath = Join-Path $scriptsPath 'Logon'
+            $gptPath = Join-Path $gpoPath 'GPT.INI'
+            $gpoDN = "CN=$gpoId,CN=Policies,CN=System,$($domain.DistinguishedName)"
+            $adGpo = Get-ADObject -Identity $gpoDN -Server $server `
+                -Properties versionNumber,gPCUserExtensionNames
+            # This dedicated GPO uses the Scripts client-side extension.
+            $extension = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B66650-4972-11D1-A7CA-0000F87571E3}]'
+            $extensions = [string]$adGpo.gPCUserExtensionNames
+            if ($extensions -notmatch '42B5FAAE-6536-11D2-AE5A-0000F87571E3') {
+                $extensions += $extension
+            }
+            $gptContent = Get-Content -LiteralPath $gptPath -Raw
+            if ($gptContent -notmatch '(?m)^Version=(\d+)\s*$') {
+                throw 'Cannot read the GPO version from GPT.INI.'
+            }
+            $version = [long]$adGpo.versionNumber
+            if ($version -ne [long]$Matches[1]) {
+                throw 'The AD and SYSVOL GPO versions do not match.'
+            }
+            # Back up the existing policy before changing its script configuration.
+            $backupPath = 'C:\myLogs\GPOBackups'
+            New-Item -Path $backupPath -ItemType Directory -Force | Out-Null
+            Backup-GPO -Guid $gpo.Id -Path $backupPath -Domain $domain.DNSRoot -Server $server | Out-Null
+            New-Item -Path $logonPath -ItemType Directory -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $logonPath 'Map-NetworkDrive.ps1') `
+                -Value $scriptContent -Encoding UTF8
+            # Register the PowerShell logon script using its relative filename.
+            $scriptSettings = @('[Logon]', '0CmdLine=Map-NetworkDrive.ps1', '0Parameters=')
+            Set-Content -LiteralPath (Join-Path $scriptsPath 'psscripts.ini') `
+                -Value $scriptSettings -Encoding Unicode
+            # Increase the user policy version while preserving the computer policy version.
+            $userVersion = (($version -shr 16) + 1) -band 65535
+            $newVersion = ($userVersion -shl 16) -bor ($version -band 65535)
+            $gptContent = $gptContent -replace '(?m)^Version=\d+[^\S\r\n]*', "Version=$newVersion"
+            Set-Content -LiteralPath $gptPath -Value $gptContent -Encoding ASCII -NoNewline
+            Set-ADObject -Identity $gpoDN -Server $server -Replace @{
+                versionNumber = [int]$newVersion
+                gPCUserExtensionNames = $extensions
+            }
+            # Link the policy to the three assessment OUs if not already linked.
+            foreach ($ouName in @('HR', 'Admin', 'Staff')) {
+                $ouDN = "OU=$ouName,$($domain.DistinguishedName)"
+                $links = (Get-GPInheritance -Target $ouDN -Domain $domain.DNSRoot -Server $server).GpoLinks
+                if (-not ($links | Where-Object { $_.GpoId -eq $gpo.Id })) {
+                    New-GPLink -Guid $gpo.Id -Target $ouDN -Domain $domain.DNSRoot `
+                        -Server $server -LinkEnabled Yes | Out-Null
+                }
+                else {
+                    Set-GPLink -Guid $gpo.Id -Target $ouDN -Domain $domain.DNSRoot `
+                        -Server $server -LinkEnabled Yes | Out-Null
+                }
+                Write-Host "GPO linked to $ouName."
+            }
+            Get-GPO -Guid $gpo.Id -Domain $domain.DNSRoot -Server $server
+            Get-Content -LiteralPath (Join-Path $scriptsPath 'psscripts.ini')
+        } -ArgumentList $scriptContent -ErrorAction Stop
+        Write-ActivityLog -Session $session -Task 'Network drive GPO deployment completed'
+        Write-Host 'Network drive GPO deployment completed.' -ForegroundColor Green
+    }
+    catch { Write-Error "Network drive GPO deployment failed: $_" }
+    finally {
+        if ($null -ne $session) { Remove-PSSession -Session $session }
+    }
+}
+
 Export-ModuleMember -Function @(
     'Write-ActivityLog',
     'Test-ServerConnection',
@@ -400,5 +498,6 @@ Export-ModuleMember -Function @(
     'Join-DomainComputer',
     'Set-DHCPConfiguration',
     'Get-TopSystemErrors',
-    'Register-DiskCleanupTask'
+    'Register-DiskCleanupTask',
+    'Set-NetworkDriveGPO'
 )
